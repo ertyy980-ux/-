@@ -1,0 +1,447 @@
+name: Build Frontline Lite
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Download Forge MDK
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-mdk.zip -o mdk.zip
+          unzip -q mdk.zip
+          chmod +x gradlew
+          rm -rf src
+      - name: Generate mod sources
+        shell: python
+        run: |
+          from pathlib import Path
+          import json
+          def write(path, text):
+              p = Path(path)
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(text.strip() + '\n', encoding='utf-8')
+          write('settings.gradle', '''
+          pluginManagement {
+              repositories {
+                  gradlePluginPortal()
+                  maven { url = 'https://maven.minecraftforge.net/' }
+              }
+          }
+          rootProject.name = 'frontline-lite'
+          ''')
+          write('build.gradle', '''
+          plugins {
+              id 'java'
+              id 'net.minecraftforge.gradle' version '[6.0,6.2)'
+          }
+          version = '0.1.0'
+          group = 'dev.frontline'
+          base { archivesName = 'frontline-lite-1.20.1' }
+          java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+          minecraft { mappings channel: 'official', version: '1.20.1' }
+          repositories { mavenCentral() }
+          dependencies { minecraft 'net.minecraftforge:forge:1.20.1-47.2.0' }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          tasks.named('jar', Jar).configure { finalizedBy 'reobfJar' }
+          ''')
+          write('gradle.properties', 'org.gradle.jvmargs=-Xmx3G\norg.gradle.daemon=false')
+          write('src/main/resources/META-INF/mods.toml', '''
+          modLoader="javafml"
+          loaderVersion="[47,)"
+          license="MIT"
+          [[mods]]
+          modId="frontline"
+          version="0.1.0"
+          displayName="Frontline Lite"
+          description=''' + "'''" + '''A small warfare prototype: firearms, a flying plane, trench tool, crawling and wounds.''' + "'''" + '''
+          [[dependencies.frontline]]
+          modId="forge"
+          mandatory=true
+          versionRange="[47.2.0,)"
+          ordering="NONE"
+          side="BOTH"
+          [[dependencies.frontline]]
+          modId="minecraft"
+          mandatory=true
+          versionRange="[1.20.1,1.20.2)"
+          ordering="NONE"
+          side="BOTH"
+          ''')
+          write('src/main/resources/pack.mcmeta', json.dumps({'pack': {'pack_format': 15, 'description': 'Frontline Lite resources'}}))
+          write('src/main/java/dev/frontline/Frontline.java', r'''
+          package dev.frontline;
+
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.core.particles.ParticleTypes;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.ResourceLocation;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.sounds.SoundEvents;
+          import net.minecraft.sounds.SoundSource;
+          import net.minecraft.tags.BlockTags;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.InteractionResultHolder;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.*;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.entity.vehicle.Boat;
+          import net.minecraft.world.item.*;
+          import net.minecraft.world.level.Level;
+          import net.minecraft.world.level.ClipContext;
+          import net.minecraft.world.phys.*;
+          import net.minecraftforge.common.MinecraftForge;
+          import net.minecraftforge.event.TickEvent;
+          import net.minecraftforge.event.entity.living.LivingHurtEvent;
+          import net.minecraftforge.eventbus.api.IEventBus;
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+          import net.minecraftforge.registries.*;
+
+          @Mod(Frontline.ID)
+          public class Frontline {
+              public static final String ID = "frontline";
+              public static final DeferredRegister<Item> ITEMS = DeferredRegister.create(ForgeRegistries.ITEMS, ID);
+              public static final DeferredRegister<EntityType<?>> ENTITIES = DeferredRegister.create(ForgeRegistries.ENTITY_TYPES, ID);
+              public static final RegistryObject<Item> AMMO = ITEMS.register("ammo", () -> new Item(new Item.Properties()));
+              public static final RegistryObject<Item> RIFLE = ITEMS.register("rifle", () -> new Gun(8, 6, 90));
+              public static final RegistryObject<Item> PISTOL = ITEMS.register("pistol", () -> new Gun(5, 10, 45));
+              public static final RegistryObject<Item> BANDAGE = ITEMS.register("bandage", Bandage::new);
+              public static final RegistryObject<Item> TRENCH_TOOL = ITEMS.register("trench_tool", TrenchTool::new);
+              public static final RegistryObject<Item> PLANE_ITEM = ITEMS.register("plane", PlaneItem::new);
+              public static final RegistryObject<EntityType<Plane>> PLANE = ENTITIES.register("plane", () ->
+                  EntityType.Builder.<Plane>of(Plane::new, MobCategory.MISC)
+                      .sized(2.8F, 1.0F).clientTrackingRange(12).updateInterval(1).build("frontline:plane"));
+
+              public Frontline() {
+                  IEventBus bus = FMLJavaModLoadingContext.get().getModEventBus();
+                  ITEMS.register(bus);
+                  ENTITIES.register(bus);
+                  MinecraftForge.EVENT_BUS.addListener(this::playerTick);
+                  MinecraftForge.EVENT_BUS.addListener(this::hurt);
+              }
+
+              private void hurt(LivingHurtEvent e) {
+                  if (e.getEntity() instanceof Player p && !p.level().isClientSide
+                          && !p.isCreative() && e.getAmount() >= 3F
+                          && p.level().getGameTime() >= p.getPersistentData().getLong("fl_protected")) {
+                      p.getPersistentData().putInt("fl_bleed", 600);
+                  }
+              }
+
+              private void playerTick(TickEvent.PlayerTickEvent e) {
+                  if (e.phase != TickEvent.Phase.END) return;
+                  Player p = e.player;
+                  boolean crawl = p.isShiftKeyDown() && p.getMainHandItem().isEmpty()
+                      && p.onGround() && !p.isPassenger() && !p.isInWater() && !p.getAbilities().flying;
+                  if (crawl) {
+                      p.setForcedPose(Pose.SWIMMING);
+                      p.getPersistentData().putBoolean("fl_crawl", true);
+                  } else if (p.getPersistentData().getBoolean("fl_crawl")) {
+                      p.setForcedPose(null);
+                      p.getPersistentData().putBoolean("fl_crawl", false);
+                  }
+                  if (p.level().isClientSide || !p.isAlive() || p.isCreative() || p.isSpectator()) return;
+                  int bleed = p.getPersistentData().getInt("fl_bleed");
+                  if (bleed > 0) {
+                      p.getPersistentData().putInt("fl_bleed", bleed - 1);
+                      if (p.tickCount % 100 == 0 && p.getHealth() > 2) {
+                          p.hurt(p.damageSources().generic(), 1F);
+                          p.displayClientMessage(Component.translatable("message.frontline.bleeding"), true);
+                      }
+                  }
+                  if (p.getHealth() <= 8 && p.tickCount % 40 == 0) {
+                      p.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 60, 0));
+                      p.addEffect(new MobEffectInstance(MobEffects.WEAKNESS, 60, 0));
+                  }
+              }
+
+              public static class Gun extends Item {
+                  final float damage;
+                  final int delay;
+                  final double range;
+                  Gun(float damage, int delay, double range) {
+                      super(new Properties().stacksTo(1));
+                      this.damage = damage; this.delay = delay; this.range = range;
+                  }
+                  @Override public InteractionResultHolder<ItemStack> use(Level level, Player p, InteractionHand hand) {
+                      ItemStack stack = p.getItemInHand(hand);
+                      if (level.isClientSide) return InteractionResultHolder.success(stack);
+                      ItemStack ammo = ItemStack.EMPTY;
+                      for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
+                          ItemStack s = p.getInventory().getItem(i);
+                          if (s.is(AMMO.get())) { ammo = s; break; }
+                      }
+                      if (!p.isCreative() && ammo.isEmpty()) {
+                          p.displayClientMessage(Component.translatable("message.frontline.no_ammo"), true);
+                          return InteractionResultHolder.fail(stack);
+                      }
+                      if (!p.isCreative()) ammo.shrink(1);
+                      p.getCooldowns().addCooldown(this, delay);
+                      Vec3 start = p.getEyePosition();
+                      Vec3 end = start.add(p.getLookAngle().scale(range));
+                      BlockHitResult wall = level.clip(new ClipContext(start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
+                      end = wall.getLocation();
+                      double nearest = start.distanceToSqr(end);
+                      Entity target = null;
+                      for (Entity candidate : level.getEntities(p, new AABB(start, end).inflate(1),
+                              ent -> ent.isAlive() && ent.isPickable() && !ent.isSpectator() && !ent.isPassengerOfSameVehicle(p))) {
+                          var hit = candidate.getBoundingBox().inflate(0.15).clip(start, end);
+                          if (hit.isPresent() && start.distanceToSqr(hit.get()) < nearest) {
+                              nearest = start.distanceToSqr(hit.get()); target = candidate;
+                          }
+                      }
+                      if (target != null) {
+                          target.hurt(p.damageSources().playerAttack(p), damage);
+                          end = start.add(p.getLookAngle().scale(Math.sqrt(nearest)));
+                      }
+                      ServerLevel server = (ServerLevel) level;
+                      Vec3 ray = end.subtract(start);
+                      int dots = Math.min(60, Math.max(1, (int) ray.length()));
+                      for (int i = 1; i <= dots; i++) {
+                          Vec3 point = start.add(ray.scale((double)i / dots));
+                          server.sendParticles(ParticleTypes.CRIT, point.x, point.y, point.z, 1, 0, 0, 0, 0);
+                      }
+                      level.playSound(null, p.blockPosition(), SoundEvents.GENERIC_EXPLODE, SoundSource.PLAYERS, 0.55F, 1.8F);
+                      return InteractionResultHolder.success(stack);
+                  }
+              }
+
+              public static class Bandage extends Item {
+                  Bandage() { super(new Properties().stacksTo(16)); }
+                  @Override public InteractionResultHolder<ItemStack> use(Level l, Player p, InteractionHand h) {
+                      ItemStack s = p.getItemInHand(h);
+                      if (!l.isClientSide) {
+                          p.getPersistentData().putInt("fl_bleed", 0);
+                          p.getPersistentData().putLong("fl_protected", l.getGameTime() + 600);
+                          p.heal(4);
+                          p.removeEffect(MobEffects.MOVEMENT_SLOWDOWN);
+                          p.removeEffect(MobEffects.WEAKNESS);
+                          p.getCooldowns().addCooldown(this, 40);
+                          if (!p.isCreative()) s.shrink(1);
+                      }
+                      return InteractionResultHolder.sidedSuccess(s, l.isClientSide);
+                  }
+              }
+
+              public static class TrenchTool extends Item {
+                  TrenchTool() { super(new Properties().durability(256)); }
+                  @Override public InteractionResultHolder<ItemStack> use(Level l, Player p, InteractionHand h) {
+                      ItemStack s = p.getItemInHand(h);
+                      if (l.isClientSide) return InteractionResultHolder.success(s);
+                      HitResult hit = p.pick(5, 0, false);
+                      if (!(hit instanceof BlockHitResult b) || hit.getType() != HitResult.Type.BLOCK)
+                          return InteractionResultHolder.pass(s);
+                      Direction dir = p.getDirection();
+                      int broken = 0;
+                      for (int distance = 0; distance < 3; distance++) {
+                          for (int depth = 0; depth < 2; depth++) {
+                              BlockPos pos = b.getBlockPos().relative(dir, distance).below(depth);
+                              var state = l.getBlockState(pos);
+                              if (state.is(BlockTags.MINEABLE_WITH_SHOVEL) && state.getDestroySpeed(l, pos) >= 0
+                                      && l.mayInteract(p, pos) && p.mayUseItemAt(pos, Direction.UP, s)) {
+                                  if (l.destroyBlock(pos, true, p)) broken++;
+                              }
+                          }
+                      }
+                      if (broken > 0) {
+                          s.hurtAndBreak(broken, p, user -> user.broadcastBreakEvent(h));
+                          p.getCooldowns().addCooldown(this, 10);
+                      }
+                      return InteractionResultHolder.success(s);
+                  }
+              }
+
+              public static class PlaneItem extends Item {
+                  PlaneItem() { super(new Properties().stacksTo(1)); }
+                  @Override public InteractionResultHolder<ItemStack> use(Level l, Player p, InteractionHand h) {
+                      ItemStack s = p.getItemInHand(h);
+                      if (!l.isClientSide) {
+                          HitResult hit = p.pick(6, 0, false);
+                          if (hit.getType() != HitResult.Type.BLOCK) return InteractionResultHolder.fail(s);
+                          Vec3 at = hit.getLocation().add(0, 1.2, 0);
+                          Plane plane = PLANE.get().create(l);
+                          if (plane == null) return InteractionResultHolder.fail(s);
+                          plane.moveTo(at.x, at.y, at.z, p.getYRot(), 0);
+                          if (!l.noCollision(plane)) return InteractionResultHolder.fail(s);
+                          l.addFreshEntity(plane);
+                          if (!p.isCreative()) s.shrink(1);
+                      }
+                      return InteractionResultHolder.sidedSuccess(s, l.isClientSide);
+                  }
+              }
+
+              public static class Plane extends Boat {
+                  public Plane(EntityType<? extends Boat> type, Level level) { super(type, level); }
+                  @Override public Item getDropItem() { return PLANE_ITEM.get(); }
+                  @Override protected boolean canAddPassenger(Entity passenger) { return getPassengers().isEmpty(); }
+                  @Override public void tick() {
+                      // Boat supplies mounting, persistence and vehicle networking.
+                      // Flight is intentionally arcade-style: automatic forward thrust.
+                      super.tick();
+                      if (getFirstPassenger() instanceof Player pilot) {
+                          setNoGravity(true);
+                          Vec3 look = pilot.getLookAngle();
+                          setYRot(pilot.getYRot());
+                          setDeltaMovement(look.x * 0.8, Math.max(-0.42, Math.min(0.42, look.y * 0.65)) + 0.04, look.z * 0.8);
+                          fallDistance = 0;
+                          pilot.fallDistance = 0;
+                      } else {
+                          setNoGravity(false);
+                      }
+                  }
+              }
+          }
+          ''')
+          write('src/main/java/dev/frontline/Client.java', r'''
+          package dev.frontline;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.math.Axis;
+          import net.minecraft.client.model.geom.ModelLayerLocation;
+          import net.minecraft.client.model.geom.ModelPart;
+          import net.minecraft.client.model.geom.PartPose;
+          import net.minecraft.client.model.geom.builders.*;
+          import net.minecraft.client.renderer.MultiBufferSource;
+          import net.minecraft.client.renderer.RenderType;
+          import net.minecraft.client.renderer.entity.EntityRenderer;
+          import net.minecraft.client.renderer.entity.EntityRendererProvider;
+          import net.minecraft.client.renderer.texture.OverlayTexture;
+          import net.minecraft.resources.ResourceLocation;
+          import net.minecraftforge.api.distmarker.Dist;
+          import net.minecraftforge.client.event.EntityRenderersEvent;
+          import net.minecraftforge.eventbus.api.SubscribeEvent;
+          import net.minecraftforge.fml.common.Mod;
+
+          @Mod.EventBusSubscriber(modid = Frontline.ID, bus = Mod.EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
+          public class Client {
+              public static final ModelLayerLocation LAYER = new ModelLayerLocation(new ResourceLocation("frontline", "plane"), "main");
+              @SubscribeEvent public static void layers(EntityRenderersEvent.RegisterLayerDefinitions e) {
+                  e.registerLayerDefinition(LAYER, () -> {
+                      MeshDefinition mesh = new MeshDefinition();
+                      mesh.getRoot().addOrReplaceChild("plane", CubeListBuilder.create()
+                          .texOffs(0, 0).addBox(-5, -4, -26, 10, 8, 48)
+                          .texOffs(0, 0).addBox(-35, -1, -7, 70, 2, 14)
+                          .texOffs(0, 0).addBox(-15, -1, 15, 30, 2, 8)
+                          .texOffs(0, 0).addBox(-1, -12, 13, 2, 12, 9)
+                          .texOffs(0, 0).addBox(-3, -7, -8, 6, 3, 10)
+                          .texOffs(0, 0).addBox(-18, -1, -28, 36, 2, 2), PartPose.ZERO);
+                      return LayerDefinition.create(mesh, 16, 16);
+                  });
+              }
+              @SubscribeEvent public static void renderers(EntityRenderersEvent.RegisterRenderers e) {
+                  e.registerEntityRenderer(Frontline.PLANE.get(), PlaneRenderer::new);
+              }
+              static class PlaneRenderer extends EntityRenderer<Frontline.Plane> {
+                  private final ModelPart model;
+                  private static final ResourceLocation TEXTURE = new ResourceLocation("minecraft", "textures/block/green_concrete.png");
+                  PlaneRenderer(EntityRendererProvider.Context ctx) {
+                      super(ctx); model = ctx.bakeLayer(LAYER); shadowRadius = 1.4F;
+                  }
+                  @Override public ResourceLocation getTextureLocation(Frontline.Plane p) { return TEXTURE; }
+                  @Override public void render(Frontline.Plane plane, float yaw, float partial,
+                          PoseStack pose, MultiBufferSource buffers, int light) {
+                      pose.pushPose();
+                      pose.translate(0, 0.6, 0);
+                      pose.mulPose(Axis.YP.rotationDegrees(180 - yaw));
+                      pose.scale(1, -1, 1);
+                      model.render(pose, buffers.getBuffer(RenderType.entityCutout(TEXTURE)), light, OverlayTexture.NO_OVERLAY);
+                      pose.popPose();
+                      super.render(plane, yaw, partial, pose, buffers, light);
+                  }
+              }
+          }
+          ''')
+          root = 'src/main/resources/'
+          ru = {'rifle': 'Винтовка', 'pistol': 'Пистолет', 'ammo': 'Патрон', 'bandage': 'Бинт', 'trench_tool': 'Окопная лопата', 'plane': 'Лёгкий военный самолёт'}
+          en = {'rifle': 'Rifle', 'pistol': 'Pistol', 'ammo': 'Cartridge', 'bandage': 'Bandage', 'trench_tool': 'Trench shovel', 'plane': 'Light military plane'}
+          textures = {'rifle': 'crossbow_standby', 'pistol': 'flint_and_steel', 'ammo': 'iron_nugget', 'bandage': 'paper', 'trench_tool': 'iron_shovel', 'plane': 'phantom_membrane'}
+          for lang, names in [('ru_ru', ru), ('en_us', en)]:
+              data = {'item.frontline.' + k: v for k, v in names.items()}
+              data['entity.frontline.plane'] = names['plane']
+              data['message.frontline.bleeding'] = 'Кровотечение! Используй бинт.' if lang == 'ru_ru' else 'Bleeding! Use a bandage.'
+              data['message.frontline.no_ammo'] = 'Нужны патроны в инвентаре.' if lang == 'ru_ru' else 'You need cartridges in your inventory.'
+              write(root + 'assets/frontline/lang/' + lang + '.json', json.dumps(data, ensure_ascii=False))
+          for name, texture in textures.items():
+              write(root + 'assets/frontline/models/item/' + name + '.json', json.dumps({'parent': 'minecraft:item/handheld' if name in ['rifle','pistol','trench_tool'] else 'minecraft:item/generated', 'textures': {'layer0': 'minecraft:item/' + texture}}))
+          def recipe(name, pattern, keys, count=1):
+              write(root + 'data/frontline/recipes/' + name + '.json', json.dumps({'type': 'minecraft:crafting_shaped', 'pattern': pattern, 'key': {k: {'item': v} for k,v in keys.items()}, 'result': {'item': 'frontline:' + name, 'count': count}}))
+          recipe('rifle', [' II', ' SI', 'S  '], {'I':'minecraft:iron_ingot', 'S':'minecraft:stick'})
+          recipe('pistol', ['II', 'S '], {'I':'minecraft:iron_ingot', 'S':'minecraft:stick'})
+          recipe('ammo', ['I', 'G'], {'I':'minecraft:iron_nugget', 'G':'minecraft:gunpowder'}, 8)
+          recipe('bandage', ['PP', 'PP'], {'P':'minecraft:paper'}, 2)
+          recipe('trench_tool', [' I', 'S '], {'I':'minecraft:iron_ingot', 'S':'minecraft:stick'})
+          recipe('plane', [' I ', 'IBI', 'IRI'], {'I':'minecraft:iron_block', 'B':'minecraft:oak_boat', 'R':'minecraft:redstone_block'})
+          write('README-RU.txt', '''
+          Frontline Lite 0.1.0 — прототип для Minecraft Java 1.20.1 / Forge 47.2.0+, Java 17.
+          Это не законченный реалистичный военный симулятор. Код требует тестирования в игре.
+          Установка: поместите frontline-lite-1.20.1-0.1.0.jar в папку mods профиля Forge.
+          На сервере мод нужен и серверу, и каждому клиенту.
+          Сначала тестируйте в новом одиночном мире с включёнными командами.
+
+          Получение предметов:
+          /give @s frontline:rifle
+          /give @s frontline:pistol
+          /give @s frontline:ammo 64
+          /give @s frontline:bandage 16
+          /give @s frontline:trench_tool
+          /give @s frontline:plane
+          Предметы также имеют рецепты. Отдельной вкладки творческого режима нет.
+
+          Оружие: ПКМ — один выстрел. Патроны берутся из инвентаря.
+          Перезарядки, прицела, автоматической очереди и собственных моделей оружия пока нет.
+          Самолёт: ПКМ предметом по открытой площадке, затем ПКМ по самолёту, чтобы сесть.
+          Тяга автоматическая после посадки. Смотрите в нужную сторону для поворота.
+          Смотрите вверх для набора высоты, вниз для снижения. Shift — выйти.
+          Не выходите на большой высоте! Парашюта нет.
+          Модель самолёта простая, зелёная, из кубов; без вооружения, топлива и анимации винта.
+          Полёт основан на механике транспорта-лодки, возможны рывки и ошибки столкновений.
+          Для посадки плавно снижайтесь над ровной площадкой, затем выходите у земли.
+          Окопная лопата: ПКМ по грунту — выкопать участок шириной 1, длиной 3, глубиной 2.
+          Работает только с блоками, добываемыми лопатой. Выпадают обычные ресурсы.
+          Не использовать на публичных серверах без проверки совместимости с защитой территорий.
+          Ползание: пустая основная рука + удерживать Shift на земле.
+          Ранения: удар от 3 единиц урона вызывает кровотечение на 30 секунд.
+          Кровотечение снимает полсердца каждые 5 секунд, если здоровье выше одного сердца.
+          При здоровье 4 сердца и ниже накладываются слабость и замедление.
+          Бинт: ПКМ — остановить кровь, восстановить 2 сердца, защита от кровотечения на 30 секунд.
+          Лечения отдельных конечностей, NPC, команд и системы войн пока нет.
+
+          Если сборка завершилась ошибкой: Actions > запуск > build > красный шаг.
+          Скопируйте первую ошибку компиляции и отправьте автору переписки для исправления.
+          Если игра падает: отправьте logs/latest.log и crash-reports, если есть.
+          Не устанавливайте непроверенный прототип в единственную копию важного мира.
+          ''')
+      - name: Build JAR
+        run: ./gradlew --no-daemon build
+      - name: Upload playable mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: Frontline-Lite-Forge-1.20.1
+          path: |
+            build/libs/frontline-lite-1.20.1-0.1.0.jar
+            README-RU.txt
+          if-no-files-found: error
+      - name: Upload source project
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Frontline-Lite-source
+          path: |
+            src/
+            build.gradle
+            settings.gradle
+            gradle.properties
+            gradlew
+            gradlew.bat
+            gradle/
+            README-RU.txt
